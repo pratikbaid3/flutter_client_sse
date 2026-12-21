@@ -8,6 +8,18 @@ import 'package:http/http.dart' as http;
 
 part 'sse_event_model.dart';
 
+/// A server response that could not be used as an SSE stream.
+class SSEHttpException implements Exception {
+  SSEHttpException(this.statusCode, this.uri, this.message);
+
+  final int statusCode;
+  final Uri uri;
+  final String message;
+
+  @override
+  String toString() => 'SSEHttpException: $message (HTTP $statusCode, $uri)';
+}
+
 /// A client for subscribing to Server-Sent Events (SSE).
 class SSEClient {
   static http.Client _client = new http.Client();
@@ -24,13 +36,16 @@ class SSEClient {
       required String url,
       required Map<String, String> header,
       required StreamController<SSEModel> streamController,
+      http.Client? client,
       Map<String, dynamic>? body}) {
     print('---RETRY CONNECTION---');
     Future.delayed(Duration(seconds: 5), () {
+      if (streamController.isClosed) return;
       subscribeToSSE(
         method: method,
         url: url,
         header: header,
+        client: client,
         body: body,
         oldStreamController: streamController,
       );
@@ -48,7 +63,8 @@ class SSEClient {
   /// [client] is an optional http client used for testing purpose
   /// or custom client.
   ///
-  /// Returns a [Stream] of [SSEModel] representing the SSE events.
+  /// Returns a [Stream] of [SSEModel] representing the SSE events. Terminal
+  /// HTTP response failures are delivered as [SSEHttpException]s.
   static Stream<SSEModel> subscribeToSSE(
       {required SSERequestType method,
       required String url,
@@ -62,10 +78,31 @@ class SSEClient {
     }
     var lineRegex = RegExp(r'^([^:]*)(?::)?(?: )?(.*)?$');
     var currentSSEModel = SSEModel(data: '', id: '', event: '');
+    http.Client? ownedClient;
+
+    void finish([Object? error, StackTrace? stackTrace]) {
+      ownedClient?.close();
+      if (streamController.isClosed) return;
+      if (error != null) streamController.addError(error, stackTrace);
+      streamController.close();
+    }
+
+    void retry() {
+      ownedClient?.close();
+      _retryConnection(
+        method: method,
+        url: url,
+        header: header,
+        client: client,
+        body: body,
+        streamController: streamController,
+      );
+    }
+
     print("--SUBSCRIBING TO SSE---");
     while (true) {
       try {
-        _client = client ?? http.Client();
+        _client = client ?? (ownedClient = http.Client());
         var request = new http.Request(
           method == SSERequestType.GET ? "GET" : "POST",
           Uri.parse(url),
@@ -83,35 +120,43 @@ class SSEClient {
 
         Future<http.StreamedResponse> response = _client.send(request);
 
-        /// Listening to the response as a stream
-        late StreamSubscription<http.StreamedResponse>
-            responseStreamSubscription;
-        responseStreamSubscription = response.asStream().listen((data) async {
-          if (data.headers["content-type"] != "text/event-stream") {
-            print("---ERROR---");
-            if (data.headers["connection"] != "keep-alive") {
-              final responseText =
-                  await data.stream.transform(Utf8Decoder()).reduce(
-                        (previous, element) => previous + element,
-                      );
-              print(responseText);
+        response.asStream().listen((data) async {
+          final statusCode = data.statusCode;
+          final contentType = {
+            for (final header in data.headers.entries)
+              header.key.toLowerCase(): header.value,
+          }['content-type'];
+          final mediaType = contentType?.split(';').first.trim().toLowerCase();
+
+          if (statusCode != 200 || mediaType != 'text/event-stream') {
+            // Release rejected responses without consuming their contents.
+            try {
+              await data.stream.listen(null).cancel();
+            } catch (error, stackTrace) {
+              finish(error, stackTrace);
+              return;
             }
-            _retryConnection(
-              method: method,
-              url: url,
-              header: header,
-              streamController: streamController,
-            );
-            responseStreamSubscription.cancel();
+
+            if (statusCode == 204) {
+              finish();
+            } else if (statusCode == 408 ||
+                statusCode == 429 ||
+                (statusCode >= 500 && statusCode < 600)) {
+              retry();
+            } else {
+              finish(SSEHttpException(
+                statusCode,
+                request.url,
+                statusCode == 200
+                    ? 'Expected a text/event-stream response'
+                    : 'The server rejected the SSE request',
+              ));
+            }
             return;
           }
 
           /// Applying transforms and listening to it
-          late StreamSubscription<String> transformedResponseStreamSubscription;
-          transformedResponseStreamSubscription = data.stream
-              .transform(Utf8Decoder())
-              .transform(LineSplitter())
-              .listen(
+          data.stream.transform(Utf8Decoder()).transform(LineSplitter()).listen(
             (dataLine) {
               if (dataLine.isEmpty) {
                 /// This means that the complete event set has been read.
@@ -149,57 +194,28 @@ class SSEClient {
                   break;
                 case 'retry':
                   break;
-                default:
-                  print("---ERROR---");
-                  print(dataLine);
-                  transformedResponseStreamSubscription.cancel();
-                  responseStreamSubscription.cancel();
-
-                  _retryConnection(
-                    method: method,
-                    url: url,
-                    header: header,
-                    streamController: streamController,
-                  );
               }
             },
             onError: (e, s) {
               print('---ERROR---');
               print(e);
-              _retryConnection(
-                method: method,
-                url: url,
-                header: header,
-                body: body,
-                streamController: streamController,
-              );
+              retry();
             },
             onDone: () {
               print('---STREAM DONE---');
-              streamController.close();
+              finish();
             },
+            cancelOnError: true,
           );
         }, onError: (e, s) {
           print('---ERROR---');
           print(e);
-          _retryConnection(
-            method: method,
-            url: url,
-            header: header,
-            body: body,
-            streamController: streamController,
-          );
+          retry();
         });
       } catch (e) {
         print('---ERROR---');
         print(e);
-        _retryConnection(
-          method: method,
-          url: url,
-          header: header,
-          body: body,
-          streamController: streamController,
-        );
+        retry();
       }
       return streamController.stream;
     }
