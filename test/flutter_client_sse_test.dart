@@ -107,5 +107,123 @@ void main() {
       await response.close();
       await done.future;
     });
+
+    test('accepts an event stream with a charset parameter', () async {
+      final client = MockHttp();
+      when(() => client.send(any())).thenAnswer(
+        (_) async => http.StreamedResponse(
+          Stream.value(utf8.encode('x-extension: ignored\ndata: accepted\n\n')),
+          200,
+          headers: {'Content-Type': 'Text/Event-Stream; charset=utf-8'},
+        ),
+      );
+
+      final events = await SSEClient.subscribeToSSE(
+        client: client,
+        method: SSERequestType.GET,
+        url: _url.toString(),
+        header: {},
+      ).toList();
+
+      expect(events.single.data?.trim(), 'accepted');
+      verify(() => client.send(any())).called(1);
+    });
+
+    for (final status in [200, 401]) {
+      test('cancels the rejected response body and reports HTTP $status',
+          () async {
+        final client = MockHttp();
+        final cancelled = Completer<void>();
+        final response = StreamController<List<int>>(
+          onCancel: cancelled.complete,
+        );
+        when(() => client.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(response.stream, status, headers: {
+            'content-type': status == 401 ? 'text/event-stream' : 'text/html',
+          }),
+        );
+
+        await expectLater(
+          SSEClient.subscribeToSSE(
+            client: client,
+            method: SSERequestType.GET,
+            url: _url.toString(),
+            header: {},
+          ),
+          emitsInOrder([
+            emitsError(isA<SSEHttpException>()
+                .having((error) => error.statusCode, 'statusCode', status)),
+            emitsDone,
+          ]),
+        );
+        expect(cancelled.isCompleted, isTrue);
+        verify(() => client.send(any())).called(1);
+        await response.close();
+      });
+    }
+
+    test('completes normally when the server returns 204', () async {
+      final client = MockHttp();
+      when(() => client.send(any())).thenAnswer(
+        (_) async => http.StreamedResponse(Stream.empty(), 204),
+      );
+
+      await expectLater(
+        SSEClient.subscribeToSSE(
+          client: client,
+          method: SSERequestType.GET,
+          url: _url.toString(),
+          header: {},
+        ),
+        emitsDone,
+      );
+      verify(() => client.send(any())).called(1);
+    });
+
+    test('retries a transient response with the original POST request',
+        () async {
+      final client = MockHttp();
+      final rejected = StreamController<List<int>>();
+      addTearDown(rejected.close);
+      var attempts = 0;
+      when(() => client.send(any())).thenAnswer((_) async {
+        if (++attempts == 1) {
+          return http.StreamedResponse(rejected.stream, 503);
+        }
+        return http.StreamedResponse(
+          Stream.value(utf8.encode('data: recovered\n\n')),
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+      });
+
+      final retryDelays = <Duration>[];
+      final events = await runZoned(
+        () => SSEClient.subscribeToSSE(
+          client: client,
+          method: SSERequestType.POST,
+          url: _url.toString(),
+          header: {'Content-Type': 'application/json'},
+          body: {'subscribe': true},
+        ).toList(),
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, callback) {
+            retryDelays.add(duration);
+            return parent.createTimer(zone, Duration.zero, callback);
+          },
+        ),
+      );
+
+      expect(events.single.data?.trim(), 'recovered');
+      expect(retryDelays, [const Duration(seconds: 5)]);
+      final requests = verify(() => client.send(captureAny())).captured;
+      expect(requests, hasLength(2));
+      for (final request in requests.cast<http.Request>()) {
+        expect(request.method, 'POST');
+        expect(request.url, _url);
+        expect(request.headers['content-type'], startsWith('application/json'));
+        expect(jsonDecode(request.body), {'subscribe': true});
+      }
+    });
   });
 }
