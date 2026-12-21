@@ -1,14 +1,14 @@
 import 'package:flutter_client_sse/flutter_client_sse.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-main() {
-  test('SSE Event Model Test', () {
+void main() {
+  test('stores data, id, and event from named arguments', () {
     final sseModel = SSEModel(data: 'data', id: 'id', event: 'event');
     expect(sseModel.id, 'id');
     expect(sseModel.event, 'event');
     expect(sseModel.data, 'data');
   });
-  test('SSE Event Model Test', () {
+  test('fromData reads the legacy three-line format', () {
     final sseModel = SSEModel.fromData('id: id\nevent: event\ndata: data');
     expect(sseModel.id, ' id');
     expect(sseModel.event, ' event');
