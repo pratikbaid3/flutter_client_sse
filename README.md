@@ -21,7 +21,7 @@ client_sse:
 ### Example
 ```dart
 ///GET REQUEST
-SSEClient.subscribeToSSE(
+final subscription = SSEClient.subscribeToSSE(
     method: SSERequestType.GET,
     url:
     'http://192.168.1.2:3000/api/activity-stream?historySnapshot=FIVE_MINUTE',
@@ -58,6 +58,16 @@ SSEClient.subscribeToSSE(
     },
 );
 ```
+
+### Cancel a subscription
+
+Keep the `StreamSubscription` returned by `listen`. When the screen or service stops listening, cancel that subscription to release its connection and any pending retry.
+
+```dart
+await subscription.cancel();
+```
+
+If the server closes the response normally, the listener receives `onDone`. `SSEClient.unsubscribeFromSSE()` stops the most recently started subscription. When you supply an `http.Client`, you manage that client's lifetime.
 
 ## Running Sample Backend
 

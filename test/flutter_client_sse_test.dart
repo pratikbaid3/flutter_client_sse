@@ -9,6 +9,37 @@ import 'package:mocktail/mocktail.dart';
 
 class MockHttp extends Mock implements http.Client {}
 
+class _ManualTimer implements Timer {
+  _ManualTimer(this.callback);
+
+  final void Function() callback;
+  @override
+  bool isActive = true;
+  @override
+  int tick = 0;
+
+  @override
+  void cancel() => isActive = false;
+
+  void fire() {
+    if (!isActive) return;
+    isActive = false;
+    tick++;
+    callback();
+  }
+}
+
+ZoneSpecification _captureRetry(Completer<_ManualTimer> scheduled) {
+  return ZoneSpecification(
+    createTimer: (self, parent, zone, duration, callback) {
+      expect(duration, const Duration(seconds: 5));
+      final timer = _ManualTimer(zone.bindCallback(callback));
+      scheduled.complete(timer);
+      return timer;
+    },
+  );
+}
+
 final _url = Uri.parse('https://example.test/events');
 
 void main() {
@@ -224,6 +255,187 @@ void main() {
         expect(request.headers['content-type'], startsWith('application/json'));
         expect(jsonDecode(request.body), {'subscribe': true});
       }
+    });
+
+    test('cancelling during the retry delay cancels the timer', () async {
+      final client = MockHttp();
+      final scheduled = Completer<_ManualTimer>();
+      when(() => client.send(any())).thenAnswer(
+        (_) async => http.StreamedResponse(Stream.empty(), 503),
+      );
+      final subscription = runZoned(
+        () => SSEClient.subscribeToSSE(
+          client: client,
+          method: SSERequestType.GET,
+          url: _url.toString(),
+          header: {},
+        ).listen((_) {}),
+        zoneSpecification: _captureRetry(scheduled),
+      );
+
+      final timer = await scheduled.future;
+      await subscription.cancel();
+      expect(timer.isActive, isFalse);
+      timer.fire();
+      verify(() => client.send(any())).called(1);
+    });
+
+    test('legacy unsubscribe still targets the latest stream after a retry',
+        () async {
+      final first = MockHttp();
+      final latest = MockHttp();
+      final scheduled = Completer<_ManualTimer>();
+      final firstListening = Completer<void>();
+      final latestListening = Completer<void>();
+      final latestCancelled = Completer<void>();
+      final firstBody = StreamController<List<int>>(
+        onListen: firstListening.complete,
+      );
+      final latestBody = StreamController<List<int>>(
+        onListen: latestListening.complete,
+        onCancel: latestCancelled.complete,
+      );
+      var firstAttempts = 0;
+      when(() => first.send(any())).thenAnswer((_) async {
+        if (++firstAttempts == 1) {
+          return http.StreamedResponse(Stream.empty(), 503);
+        }
+        return http.StreamedResponse(firstBody.stream, 200,
+            headers: {'content-type': 'text/event-stream'});
+      });
+      when(() => latest.send(any())).thenAnswer(
+        (_) async => http.StreamedResponse(latestBody.stream, 200,
+            headers: {'content-type': 'text/event-stream'}),
+      );
+      final firstEvents = runZoned(
+        () => SSEClient.subscribeToSSE(
+          client: first,
+          method: SSERequestType.GET,
+          url: _url.toString(),
+          header: {},
+        ).toList(),
+        zoneSpecification: _captureRetry(scheduled),
+      );
+      final timer = await scheduled.future;
+      final latestEvents = SSEClient.subscribeToSSE(
+        client: latest,
+        method: SSERequestType.GET,
+        url: _url.toString(),
+        header: {},
+      ).toList();
+      await latestListening.future;
+      timer.fire();
+      await firstListening.future;
+
+      SSEClient.unsubscribeFromSSE();
+      expect(await latestEvents, isEmpty);
+      expect(latestCancelled.isCompleted, isTrue);
+      await latestBody.close();
+      firstBody.add(utf8.encode('data: still connected\n\n'));
+      await firstBody.close();
+
+      expect((await firstEvents).single.data?.trim(), 'still connected');
+      verify(() => first.send(any())).called(2);
+      verify(() => latest.send(any())).called(1);
+    });
+
+    test('clean EOF closes the owned client and preserves the supplied hook',
+        () async {
+      final client = MockHttp();
+      final cancelled = Completer<void>();
+      final controller =
+          StreamController<SSEModel>(onCancel: cancelled.complete);
+      when(() => client.send(any())).thenAnswer(
+        (_) async => http.StreamedResponse(
+          Stream.value(utf8.encode('data: complete\n\n')),
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        ),
+      );
+
+      final stream = http.runWithClient(
+        () => SSEClient.subscribeToSSE(
+          method: SSERequestType.GET,
+          url: _url.toString(),
+          header: {},
+          oldStreamController: controller,
+        ),
+        () => client,
+      );
+      expect(stream, controller.stream);
+      expect((await stream.toList()).single.data?.trim(), 'complete');
+      await cancelled.future;
+      verify(client.close).called(1);
+    });
+
+    test('cancelling one stream leaves another using the same client active',
+        () async {
+      final client = MockHttp();
+      final firstCancelled = Completer<void>();
+      final firstResponse = StreamController<List<int>>(
+        onCancel: firstCancelled.complete,
+      );
+      final secondResponse = StreamController<List<int>>();
+      when(() => client.send(any())).thenAnswer((call) async {
+        final request = call.positionalArguments.single as http.Request;
+        return http.StreamedResponse(
+          request.url.path == '/first'
+              ? firstResponse.stream
+              : secondResponse.stream,
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+      });
+      final firstEvent = Completer<SSEModel>();
+      final first = SSEClient.subscribeToSSE(
+        client: client,
+        method: SSERequestType.GET,
+        url: _url.resolve('/first').toString(),
+        header: {},
+      ).listen(firstEvent.complete);
+      final second = SSEClient.subscribeToSSE(
+        client: client,
+        method: SSERequestType.GET,
+        url: _url.resolve('/second').toString(),
+        header: {},
+      ).toList();
+
+      firstResponse.add(utf8.encode('data: first\n\n'));
+      expect((await firstEvent.future).data?.trim(), 'first');
+      await first.cancel();
+      expect(firstCancelled.isCompleted, isTrue);
+      await firstResponse.close();
+
+      secondResponse.add(utf8.encode('data: second\n\n'));
+      await secondResponse.close();
+      expect((await second).single.data?.trim(), 'second');
+      verifyNever(client.close);
+    });
+
+    test('cancels a response that arrives after its listener has stopped',
+        () async {
+      final client = MockHttp();
+      final pending = Completer<http.StreamedResponse>();
+      final cancelled = Completer<void>();
+      final response =
+          StreamController<List<int>>(onCancel: cancelled.complete);
+      when(() => client.send(any())).thenAnswer((_) => pending.future);
+      final events = <SSEModel>[];
+      final subscription = SSEClient.subscribeToSSE(
+        client: client,
+        method: SSERequestType.GET,
+        url: _url.toString(),
+        header: {},
+      ).listen(events.add);
+
+      await subscription.cancel();
+      pending.complete(http.StreamedResponse(response.stream, 200,
+          headers: {'content-type': 'text/event-stream'}));
+      await cancelled.future;
+      await response.close();
+
+      expect(events, isEmpty);
+      verify(() => client.send(any())).called(1);
     });
   });
 }
